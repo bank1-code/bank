@@ -62,6 +62,18 @@ def init_db() -> None:
                 CHECK ((deposit_cents > 0 AND withdrawal_cents = 0) OR (withdrawal_cents > 0 AND deposit_cents = 0))
             );
             CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(txn_date);
+            CREATE TABLE IF NOT EXISTS cash_transactions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                txn_date TEXT NOT NULL,
+                description TEXT NOT NULL,
+                receipt_cents INTEGER NOT NULL DEFAULT 0,
+                payment_cents INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                CHECK (receipt_cents >= 0),
+                CHECK (payment_cents >= 0),
+                CHECK ((receipt_cents > 0 AND payment_cents = 0) OR (payment_cents > 0 AND receipt_cents = 0))
+            );
+            CREATE INDEX IF NOT EXISTS idx_cash_transactions_date ON cash_transactions(txn_date);
             """
         )
 
@@ -209,7 +221,7 @@ def page(title: str, content: str, authenticated: bool, csrf: str, params=None) 
     if authenticated:
         nav = f"""
         <nav>
-          <a href="/">العمليات</a><a href="/reports">التقارير</a><a href="/settings/password">كلمة المرور</a>
+          <a href="/">البنك</a><a href="/cash">الصندوق</a><a href="/reports">التقارير</a><a href="/settings/password">الإعدادات</a>
           <form action="/logout" method="post" class="inline-form"><input type="hidden" name="csrf_token" value="{esc(csrf)}"><button class="link-button">خروج</button></form>
         </nav>"""
     flash = current_flash(params or {})
@@ -245,6 +257,55 @@ def list_transactions(start: str | None = None, end: str | None = None):
     sql += " ORDER BY txn_date, id"
     with db_connect() as conn:
         return conn.execute(sql, values).fetchall()
+
+
+def list_cash_transactions(start: str | None = None, end: str | None = None):
+    sql = "SELECT * FROM cash_transactions"
+    values: list[str] = []
+    where = []
+    if start:
+        where.append("txn_date >= ?")
+        values.append(start)
+    if end:
+        where.append("txn_date <= ?")
+        values.append(end)
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY txn_date, id"
+    with db_connect() as conn:
+        return conn.execute(sql, values).fetchall()
+
+
+def opening_cash_balance(before: str | None = None) -> int:
+    sql = "SELECT COALESCE(SUM(receipt_cents),0)-COALESCE(SUM(payment_cents),0) FROM cash_transactions"
+    values = []
+    if before:
+        sql += " WHERE txn_date < ?"
+        values.append(before)
+    with db_connect() as conn:
+        return int(conn.execute(sql, values).fetchone()[0])
+
+
+def cash_rows_with_balances(rows, opening=0):
+    balance = opening
+    result = []
+    for row in rows:
+        balance += row["receipt_cents"] - row["payment_cents"]
+        result.append((row, balance))
+    return result
+
+
+def cash_rows_html(rows_with_balance, actions=True) -> str:
+    output = []
+    for row, balance in rows_with_balance:
+        receipt = money(row["receipt_cents"]) if row["receipt_cents"] else "—"
+        payment = money(row["payment_cents"]) if row["payment_cents"] else "—"
+        action = ""
+        if actions:
+            action = f'''<td class="actions no-print"><a href="/cash/transactions/{row['id']}/edit">تعديل</a><form action="/cash/transactions/{row['id']}/delete" method="post" onsubmit="return confirm('هل تريد حذف حركة الصندوق؟')"><input type="hidden" name="csrf_token" value="CSRF_PLACEHOLDER"><button class="danger-link">حذف</button></form></td>'''
+        output.append(f"<tr><td>{esc(row['txn_date'].replace('-', '/'))}</td><td>{esc(row['description'])}</td><td class='money positive'>{receipt}</td><td class='money negative'>{payment}</td><td class='money'><strong>{money(balance)}</strong></td>{action}</tr>")
+    colspan = 6 if actions else 5
+    return "".join(output) or f'<tr><td class="empty" colspan="{colspan}">لا توجد حركات صندوق حتى الآن.</td></tr>'
 
 
 def opening_balance(before: str | None = None) -> int:
@@ -347,6 +408,85 @@ def app(environ, start_response):
     if auth_redirect:
         return auth_redirect
 
+
+    if path == "/cash" and method == "GET":
+        txns = list_cash_transactions()
+        total_receipts = sum(r["receipt_cents"] for r in txns)
+        total_payments = sum(r["payment_cents"] for r in txns)
+        balance = total_receipts - total_payments
+        rows = cash_rows_with_balances(txns)
+        rows.reverse()
+        table_rows = cash_rows_html(rows).replace("CSRF_PLACEHOLDER", esc(csrf))
+        body = f'''
+<section class="hero"><div><span class="eyebrow">الرصيد الحالي للصندوق</span><h1 class="balance">{money(balance)} <small>ر.س</small></h1></div><div class="summary-grid"><div class="summary-card"><span>إجمالي المقبوضات</span><strong>{money(total_receipts)}</strong></div><div class="summary-card"><span>إجمالي المدفوعات</span><strong>{money(total_payments)}</strong></div></div></section>
+<section class="card no-print"><h2>إضافة حركة صندوق</h2><form action="/cash/transactions/add" method="post" class="form-grid transaction-form"><input type="hidden" name="csrf_token" value="{esc(csrf)}"><label>التاريخ<input type="date" name="txn_date" value="{today_iso()}" required></label><label class="wide">البيان<input type="text" name="description" maxlength="250" placeholder="مثال: قبض مبيعات نقدية" required></label><label>نوع الحركة<select name="txn_type"><option value="receipt">قبض</option><option value="payment">صرف</option></select></label><label>المبلغ<input type="number" name="amount" min="0.01" step="0.01" required></label><button class="primary">حفظ الحركة</button></form></section>
+<section class="card"><div class="section-head"><h2>حركات الصندوق</h2><a class="secondary no-print" href="/reports?account=cash">تقارير الصندوق</a></div><div class="table-wrap"><table><thead><tr><th>التاريخ</th><th>البيان</th><th>قبض</th><th>صرف</th><th>الرصيد</th><th class="no-print">إجراء</th></tr></thead><tbody>{table_rows}</tbody></table></div></section>'''
+        return html_response(page("الصندوق", body, True, csrf, params))
+
+    if path == "/cash/transactions/add" and method == "POST":
+        form = parse_form(environ)
+        if not csrf_ok(form, cookies):
+            return html_response("رمز الحماية غير صالح.", 400)
+        try:
+            txn_date = parse_date(form.get("txn_date", ""))
+            description = form.get("description", "").strip()
+            if not description:
+                raise ValueError("البيان مطلوب.")
+            if len(description) > 250:
+                raise ValueError("البيان طويل جدًا.")
+            txn_type = form.get("txn_type")
+            if txn_type not in {"receipt", "payment"}:
+                raise ValueError("نوع حركة الصندوق غير صحيح.")
+            cents = parse_amount_to_cents(form.get("amount", ""))
+            receipt, payment = (cents, 0) if txn_type == "receipt" else (0, cents)
+            with db_connect() as conn:
+                conn.execute("INSERT INTO cash_transactions(txn_date,description,receipt_cents,payment_cents,created_at) VALUES(?,?,?,?,?)", (txn_date, description, receipt, payment, datetime.utcnow().isoformat()))
+            return redirect(start_response, "/cash?" + urlencode({"msg": "تمت إضافة حركة الصندوق."}))
+        except ValueError as exc:
+            return redirect(start_response, "/cash?" + urlencode({"msg": str(exc), "kind": "error"}))
+
+    if path.startswith("/cash/transactions/"):
+        parts = path.strip("/").split("/")
+        if len(parts) == 4 and parts[0] == "cash" and parts[1] == "transactions" and parts[2].isdigit():
+            txn_id = int(parts[2])
+            action = parts[3]
+            with db_connect() as conn:
+                txn = conn.execute("SELECT * FROM cash_transactions WHERE id=?", (txn_id,)).fetchone()
+            if not txn:
+                return html_response(page("غير موجود", "<section class='card'><h1>حركة الصندوق غير موجودة.</h1></section>", True, csrf), 404)
+            if action == "delete" and method == "POST":
+                form = parse_form(environ)
+                if not csrf_ok(form, cookies):
+                    return html_response("رمز الحماية غير صالح.", 400)
+                with db_connect() as conn:
+                    conn.execute("DELETE FROM cash_transactions WHERE id=?", (txn_id,))
+                return redirect(start_response, "/cash?" + urlencode({"msg": "تم حذف حركة الصندوق."}))
+            if action == "edit":
+                if method == "POST":
+                    form = parse_form(environ)
+                    if not csrf_ok(form, cookies):
+                        return html_response("رمز الحماية غير صالح.", 400)
+                    try:
+                        txn_date = parse_date(form.get("txn_date", ""))
+                        description = form.get("description", "").strip()
+                        if not description:
+                            raise ValueError("البيان مطلوب.")
+                        txn_type = form.get("txn_type")
+                        if txn_type not in {"receipt", "payment"}:
+                            raise ValueError("نوع حركة الصندوق غير صحيح.")
+                        cents = parse_amount_to_cents(form.get("amount", ""))
+                        receipt, payment = (cents, 0) if txn_type == "receipt" else (0, cents)
+                        with db_connect() as conn:
+                            conn.execute("UPDATE cash_transactions SET txn_date=?,description=?,receipt_cents=?,payment_cents=? WHERE id=?", (txn_date, description, receipt, payment, txn_id))
+                        return redirect(start_response, "/cash?" + urlencode({"msg": "تم تحديث حركة الصندوق."}))
+                    except ValueError as exc:
+                        return redirect(start_response, f"/cash/transactions/{txn_id}/edit?" + urlencode({"msg": str(exc), "kind": "error"}))
+                amount = txn["receipt_cents"] or txn["payment_cents"]
+                receipt_selected = "selected" if txn["receipt_cents"] else ""
+                payment_selected = "selected" if txn["payment_cents"] else ""
+                body = f'''<section class="card narrow"><h1>تعديل حركة الصندوق</h1><form method="post" class="form-grid single"><input type="hidden" name="csrf_token" value="{esc(csrf)}"><label>التاريخ<input type="date" name="txn_date" value="{esc(txn['txn_date'])}" required></label><label>البيان<input type="text" name="description" value="{esc(txn['description'])}" maxlength="250" required></label><label>نوع الحركة<select name="txn_type"><option value="receipt" {receipt_selected}>قبض</option><option value="payment" {payment_selected}>صرف</option></select></label><label>المبلغ<input type="number" name="amount" min="0.01" step="0.01" value="{amount/100:.2f}" required></label><div class="button-row"><button class="primary">حفظ التعديل</button><a class="secondary" href="/cash">إلغاء</a></div></form></section>'''
+                return html_response(page("تعديل حركة الصندوق", body, True, csrf, params))
+
     if path == "/" and method == "GET":
         txns = list_transactions()
         total_dep = sum(r["deposit_cents"] for r in txns)
@@ -359,7 +499,7 @@ def app(environ, start_response):
 <section class="hero"><div><span class="eyebrow">الرصيد الحالي</span><h1 class="balance">{money(balance)} <small>ر.س</small></h1></div><div class="summary-grid"><div class="summary-card"><span>إجمالي الإيداعات</span><strong>{money(total_dep)}</strong></div><div class="summary-card"><span>إجمالي المسحوبات</span><strong>{money(total_wd)}</strong></div></div></section>
 <section class="card no-print"><h2>إضافة عملية</h2><form action="/transactions/add" method="post" class="form-grid transaction-form"><input type="hidden" name="csrf_token" value="{esc(csrf)}"><label>التاريخ<input type="date" name="txn_date" value="{today_iso()}" required></label><label class="wide">البيان<input type="text" name="description" maxlength="250" placeholder="مثال: مبيعات اليوم" required></label><label>النوع<select name="txn_type"><option value="deposit">إيداع</option><option value="withdrawal">سحب</option></select></label><label>المبلغ<input type="number" name="amount" min="0.01" step="0.01" required></label><button class="primary">حفظ العملية</button></form></section>
 <section class="card"><div class="section-head"><h2>سجل العمليات</h2><a class="secondary no-print" href="/reports">عرض التقارير</a></div><div class="table-wrap"><table><thead><tr><th>التاريخ</th><th>البيان</th><th>إيداع</th><th>سحب</th><th>الرصيد</th><th class="no-print">إجراء</th></tr></thead><tbody>{table_rows}</tbody></table></div></section>'''
-        return html_response(page("العمليات", body, True, csrf, params))
+        return html_response(page("البنك", body, True, csrf, params))
 
     if path == "/transactions/add" and method == "POST":
         form = parse_form(environ)
@@ -429,6 +569,8 @@ def app(environ, start_response):
         data_html = ""
         if params.get("mode"):
             try:
+                account = params.get("account", "bank")
+                is_cash = account == "cash"
                 mode = params.get("mode", "daily")
                 if mode == "range":
                     start = parse_date(params.get("from_date", ""), "تاريخ البداية")
@@ -440,21 +582,22 @@ def app(environ, start_response):
                     start = end = parse_date(params.get("date", today_iso()))
                     title = f"التقرير اليومي ليوم {start.replace('-', '/')}"
                     mode = "daily"
-                txns = list_transactions(start, end)
-                opening = opening_balance(start)
-                rows = rows_with_balances(txns, opening)
-                dep = sum(r["deposit_cents"] for r in txns)
-                wd = sum(r["withdrawal_cents"] for r in txns)
+                txns = list_cash_transactions(start, end) if is_cash else list_transactions(start, end)
+                opening = opening_cash_balance(start) if is_cash else opening_balance(start)
+                rows = cash_rows_with_balances(txns, opening) if is_cash else rows_with_balances(txns, opening)
+                dep = sum(r["receipt_cents"] for r in txns) if is_cash else sum(r["deposit_cents"] for r in txns)
+                wd = sum(r["payment_cents"] for r in txns) if is_cash else sum(r["withdrawal_cents"] for r in txns)
                 closing = opening + dep - wd
-                query = urlencode({"mode": mode, "date": start} if mode == "daily" else {"mode": mode, "from_date": start, "to_date": end})
-                report_rows = operation_rows_html(rows, actions=False)
-                data_html = f'''<section class="card"><div class="section-head no-print"><div><h2>{esc(title)}</h2><p class="muted">للحفظ PDF اختر “طباعة / PDF”.</p></div><div class="button-row"><button class="secondary" onclick="window.print()">طباعة / PDF</button><a class="secondary" href="/reports.csv?{query}">تنزيل CSV</a></div></div><div class="print-only"><h1>{esc(title)}</h1></div><div class="report-summary"><div><span>الرصيد الافتتاحي</span><strong>{money(opening)}</strong></div><div><span>الإيداعات</span><strong>{money(dep)}</strong></div><div><span>المسحوبات</span><strong>{money(wd)}</strong></div><div><span>صافي الحركة</span><strong>{money(dep-wd)}</strong></div><div><span>الرصيد الختامي</span><strong>{money(closing)}</strong></div></div><div class="table-wrap"><table><thead><tr><th>التاريخ</th><th>البيان</th><th>إيداع</th><th>سحب</th><th>الرصيد</th></tr></thead><tbody>{report_rows}</tbody></table></div></section>'''
+                query = urlencode({"account": account, "mode": mode, "date": start} if mode == "daily" else {"account": account, "mode": mode, "from_date": start, "to_date": end})
+                report_rows = cash_rows_html(rows, actions=False) if is_cash else operation_rows_html(rows, actions=False)
+                account_title = "الصندوق" if is_cash else "البنك"
+                data_html = f'''<section class="card"><div class="section-head no-print"><div><h2>{esc(title)} — {account_title}</h2><p class="muted">للحفظ PDF اختر “طباعة / PDF”.</p></div><div class="button-row"><button class="secondary" onclick="window.print()">طباعة / PDF</button><a class="secondary" href="/reports.csv?{query}">تنزيل CSV</a></div></div><div class="print-only"><h1>{esc(title)}</h1></div><div class="report-summary"><div><span>الرصيد الافتتاحي</span><strong>{money(opening)}</strong></div><div><span>{"المقبوضات" if is_cash else "الإيداعات"}</span><strong>{money(dep)}</strong></div><div><span>{"المدفوعات" if is_cash else "المسحوبات"}</span><strong>{money(wd)}</strong></div><div><span>صافي الحركة</span><strong>{money(dep-wd)}</strong></div><div><span>الرصيد الختامي</span><strong>{money(closing)}</strong></div></div><div class="table-wrap"><table><thead><tr><th>التاريخ</th><th>البيان</th><th>{"قبض" if is_cash else "إيداع"}</th><th>{"صرف" if is_cash else "سحب"}</th><th>الرصيد</th></tr></thead><tbody>{report_rows}</tbody></table></div></section>'''
             except ValueError as exc:
                 data_html = f'<div class="flash error">{esc(exc)}</div>'
         daily_date = esc(params.get("date", today_iso()))
         from_date = esc(params.get("from_date", today_iso()))
         to_date = esc(params.get("to_date", today_iso()))
-        body = f'''<section class="card no-print"><h1>التقارير</h1><div class="report-filters"><form method="get" class="filter-box"><input type="hidden" name="mode" value="daily"><h3>تقرير يومي</h3><label>اختر اليوم<input type="date" name="date" value="{daily_date}" required></label><button class="primary">عرض التقرير</button></form><form method="get" class="filter-box"><input type="hidden" name="mode" value="range"><h3>من تاريخ إلى تاريخ</h3><label>من<input type="date" name="from_date" value="{from_date}" required></label><label>إلى<input type="date" name="to_date" value="{to_date}" required></label><button class="primary">عرض التقرير</button></form></div></section>{data_html}'''
+        body = f'''<section class="card no-print"><h1>التقارير</h1><div class="filter-box" style="margin-bottom:18px"><label>القسم<select onchange="window.location.href='/reports?account='+this.value"><option value="bank" {"selected" if params.get("account", "bank") == "bank" else ""}>تقارير البنك</option><option value="cash" {"selected" if params.get("account") == "cash" else ""}>تقارير الصندوق</option></select></label></div><div class="report-filters"><form method="get" class="filter-box"><input type="hidden" name="account" value="{esc(params.get("account", "bank"))}"><input type="hidden" name="mode" value="daily"><h3>تقرير يومي</h3><label>اختر اليوم<input type="date" name="date" value="{daily_date}" required></label><button class="primary">عرض التقرير</button></form><form method="get" class="filter-box"><input type="hidden" name="account" value="{esc(params.get("account", "bank"))}"><input type="hidden" name="mode" value="range"><h3>من تاريخ إلى تاريخ</h3><label>من<input type="date" name="from_date" value="{from_date}" required></label><label>إلى<input type="date" name="to_date" value="{to_date}" required></label><button class="primary">عرض التقرير</button></form></div></section>{data_html}'''
         return html_response(page("التقارير", body, True, csrf, params))
 
     if path == "/reports.csv" and method == "GET":
@@ -469,20 +612,24 @@ def app(environ, start_response):
             else:
                 start = end = parse_date(params.get("date", today_iso()))
                 title = f"التقرير اليومي {start}"
-            txns = list_transactions(start, end)
-            opening = opening_balance(start)
-            rows = rows_with_balances(txns, opening)
-            dep = sum(r["deposit_cents"] for r in txns)
-            wd = sum(r["withdrawal_cents"] for r in txns)
+            account = params.get("account", "bank")
+            is_cash = account == "cash"
+            txns = list_cash_transactions(start, end) if is_cash else list_transactions(start, end)
+            opening = opening_cash_balance(start) if is_cash else opening_balance(start)
+            rows = cash_rows_with_balances(txns, opening) if is_cash else rows_with_balances(txns, opening)
+            dep = sum(r["receipt_cents"] for r in txns) if is_cash else sum(r["deposit_cents"] for r in txns)
+            wd = sum(r["payment_cents"] for r in txns) if is_cash else sum(r["withdrawal_cents"] for r in txns)
             stream = io.StringIO()
             writer = csv.writer(stream)
             writer.writerow([title]); writer.writerow(["الرصيد الافتتاحي", money(opening)]); writer.writerow([])
-            writer.writerow(["التاريخ", "البيان", "إيداع", "سحب", "الرصيد"])
+            writer.writerow(["التاريخ", "البيان", "قبض" if is_cash else "إيداع", "صرف" if is_cash else "سحب", "الرصيد"])
             for row, bal in rows:
-                writer.writerow([row["txn_date"], row["description"], money(row["deposit_cents"]) if row["deposit_cents"] else "", money(row["withdrawal_cents"]) if row["withdrawal_cents"] else "", money(bal)])
+                first = row["receipt_cents"] if is_cash else row["deposit_cents"]
+                second = row["payment_cents"] if is_cash else row["withdrawal_cents"]
+                writer.writerow([row["txn_date"], row["description"], money(first) if first else "", money(second) if second else "", money(bal)])
             writer.writerow([]); writer.writerow(["إجمالي الإيداعات", money(dep)]); writer.writerow(["إجمالي المسحوبات", money(wd)]); writer.writerow(["صافي الحركة", money(dep-wd)]); writer.writerow(["الرصيد الختامي", money(opening+dep-wd)])
             data = ("\ufeff" + stream.getvalue()).encode("utf-8")
-            filename = f"report-{start}-{end}.csv"
+            filename = f"report-{account}-{start}-{end}.csv"
             return response(start_response, data, 200, [("Content-Disposition", f'attachment; filename="{filename}"')], "text/csv; charset=utf-8")
         except ValueError as exc:
             return html_response(page("خطأ", f"<section class='card'><h1>{esc(exc)}</h1></section>", True, csrf), 400)
