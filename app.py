@@ -27,7 +27,7 @@ SECRET_KEY = os.getenv("SECRET_KEY", "development-secret-change-this").encode("u
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "0") == "1"
 MAX_BODY = 1024 * 1024
 BANK_TABLES = {"bank": "transactions", "rekaz": "rekaz_transactions"}
-ACCOUNT_TITLES = {"bank": "البنك", "rekaz": "بنك ركاز", "cash": "الصندوق"}
+ACCOUNT_TITLES = {"bank": "البنك", "rekaz": "بنك ركائز", "cash": "الصندوق"}
 
 CSS = r"""
 :root{--bg:#f4f7fa;--card:#fff;--text:#1b2836;--muted:#687786;--primary:#17324d;--border:#dfe6ec;--green:#13795b;--red:#b42318;--shadow:0 10px 30px rgba(23,50,77,.08)}
@@ -235,7 +235,7 @@ def page(title: str, content: str, authenticated: bool, csrf: str, params=None) 
     if authenticated:
         nav = f"""
         <nav>
-          <a href="/">البنك</a><a href="/rekaz">بنك ركاز</a><a href="/cash">الصندوق</a><a href="/reports">التقارير</a><a href="/settings/password">الإعدادات</a>
+          <a href="/">البنك</a><a href="/rekaz">بنك ركائز</a><a href="/cash">الصندوق</a><a href="/reports">التقارير</a><a href="/settings/password">الإعدادات</a>
           <form action="/logout" method="post" class="inline-form"><input type="hidden" name="csrf_token" value="{esc(csrf)}"><button class="link-button">خروج</button></form>
         </nav>"""
     flash = current_flash(params or {})
